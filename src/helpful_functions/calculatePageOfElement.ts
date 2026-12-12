@@ -1,10 +1,10 @@
 export function calculatePageOfElement(element: HTMLElement) {
-    const bookElement = document.getElementById("bok-main-element");
-    if (bookElement !== null) {
-        const pageWidth = bookElement.getBoundingClientRect().width
-        // Get element's position relative to its offset parent
-        const elementOffsetLeft = element.offsetLeft;
-        return Math.floor(elementOffsetLeft/pageWidth);
-    }
-    else throw Error;
+    const book = document.getElementById("bok-main-element");
+    if (!book?.contains(element)) throw new Error("Target outside the book");
+    const viewport = book.getBoundingClientRect();
+    // offsetLeft can be relative to a positioned chapter. Use the first
+    // fragment in book coordinates, including any scroll already in progress.
+    const first = element.getClientRects()[0];
+    if (!first || viewport.width <= 0) throw new Error("Book target has no layout");
+    return Math.floor((first.left - viewport.left + book.scrollLeft + 0.5) / viewport.width);
 }

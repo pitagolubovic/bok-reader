@@ -653,3 +653,33 @@
         -webkit-backdrop-filter: none;
     }
 }
+
+.bok-reader-container .page-turn-overlay--paper {
+    background: transparent;
+    perspective: none;
+}
+
+.paper-sheet .page-turn-face:nth-child(2) {
+    transform-origin: 0 0;
+    backface-visibility: visible;
+    background: color-mix(in srgb, var(--bg-color) 94%, #e5cfac);
+    box-shadow: inset 0 0 0 1px rgb(120 99 72 / 24%);
+}
+
+.paper-sheet .page-turn-face:nth-child(2) .book-page--page-turn-clone {
+    opacity: 0.085;
+}
+
+.paper-crease {
+    position: absolute;
+    top: 0;
+    left: -50%;
+    width: 100%;
+    height: 150%;
+    transform-origin: 50% 0;
+    background: linear-gradient(90deg,
+        transparent 30%, rgb(70 43 16 / 9%) 41%,
+        rgb(255 250 230 / 24%) 47%, rgb(255 255 255 / 40%) 49.6%,
+        rgb(66 39 12 / 24%) 50%, rgb(0 0 0 / 30%) 50.1%,
+        rgb(0 0 0 / 12%) 54%, transparent 64%);
+}

@@ -11,12 +11,12 @@ import React, {
     memo
 } from "react";
 import usePage from "../hooks/usePage";
-import usePercentageRead from "../hooks/usePercentageRead";
+import { resolvePage, spreadForProgress } from "./BokReader/navigation";
 import useNavigation from "../hooks/useNavigation";
 import PageNumber from "./PageNumber/PageNumber";
 import { calculatePageOfElement } from "../helpful_functions/calculatePageOfElement";
 import Toast from "./Toast/Toast";
-import type { PageTurnAnimation } from "./BokReader/pageTurnAnimations";
+import { paperFold, PAPER_FOLD_DURATION_MS, type PageTurnAnimation } from "./BokReader/pageTurnAnimations";
 
 export interface BookHandle {
     goToPage: (page: number) => void;
@@ -220,6 +220,7 @@ const clearPageTurnOverlay = (overlayElement: HTMLElement | null) => {
     if (!overlayElement) return;
     overlayElement.classList.remove("page-turn-overlay--active");
     overlayElement.classList.remove("page-turn-overlay--primed");
+    overlayElement.classList.remove("page-turn-overlay--paper");
     overlayElement.replaceChildren();
 };
 
@@ -384,7 +385,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
             cancelled = true;
         };
     }, [bookFontsLoaded, hasPageSize]);
-    const [percentRead, setPercentRead] = usePercentageRead(bookRef);
+    const [percentRead, setPercentRead] = useState(0);
     const [currentPage, setCurrentPage] = useState(1);
     // Mirrors currentPage so rapid page turns don't read a stale value
     // between renders.
@@ -441,7 +442,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
     const primePageTurnFaces = useCallback(() => {
         primeIdleHandleRef.current = null;
 
-        if (pageTurnAnimation !== "three-d" || prefersReducedMotion()) return;
+        if ((pageTurnAnimation !== "three-d" && pageTurnAnimation !== "paper") || prefersReducedMotion()) return;
         if (!layoutReadyRef.current || pageWidth <= 0) return;
 
         if (animationRef.current || cubeTurnRef.current) {
@@ -484,7 +485,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
             cancelIdleTask(primeIdleHandleRef.current);
             primeIdleHandleRef.current = null;
         }
-        if (pageTurnAnimation !== "three-d") return;
+        if ((pageTurnAnimation !== "three-d" && pageTurnAnimation !== "paper")) return;
         primeIdleHandleRef.current = requestIdleTask(primePageTurnFaces);
     }, [pageTurnAnimation, primePageTurnFaces]);
 
@@ -516,9 +517,6 @@ const Book = forwardRef<BookHandle, PageProps>(({
         if (onPageChange) onPageChange(currentPage);
     }, [currentPage, onPageChange]);
 
-    useEffect(() => {
-        percentReadRef.current = percentRead;
-    }, [percentRead]);
 
     useEffect(() => {
         if (!progressStorageKey) return;
@@ -546,6 +544,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
         }
 
         skipProgressPersistRef.current = true;
+        percentReadRef.current = restoredProgress;
         setPercentRead(restoredProgress);
         const clearSkipTimer = setTimeout(() => {
             skipProgressPersistRef.current = false;
@@ -576,6 +575,51 @@ const Book = forwardRef<BookHandle, PageProps>(({
 
     // Turns the cube from the page at `start` to the page at `target`.
     // Returns false when the turn can't be animated, so the caller can jump.
+    const runPaperTurn = useCallback((source: HTMLDivElement, from: number, to: number) => {
+        const overlay = pageTurnOverlayRef.current;
+        const width = source.clientWidth;
+        const height = source.clientHeight;
+        if (!overlay || !width || !height) {
+            source.scrollLeft = to;
+            return;
+        }
+        let faces = primedFacesRef.current;
+        if (!faces || faces.depth !== width / 2 || faces.height !== height) {
+            faces = buildPageTurnFaces(source, width / 2);
+            primedFacesRef.current = faces;
+            overlay.replaceChildren(faces.cube);
+        }
+        const { cube, outgoingFace, incomingFace, outgoingClone, incomingClone } = faces;
+        cube.classList.add("paper-sheet");
+        cube.style.transform = outgoingFace.style.transform = "none";
+        const crease = cube.querySelector<HTMLElement>(".paper-crease") ?? document.createElement("div");
+        crease.className = "paper-crease";
+        if (!crease.parentNode) cube.append(crease);
+        overlay.classList.add("page-turn-overlay--active", "page-turn-overlay--paper");
+        outgoingClone.scrollLeft = incomingClone.scrollLeft = from;
+        source.scrollLeft = to;
+
+        const start = performance.now();
+        const draw = (now: number) => {
+            const progress = Math.max(0, (now - start) / PAPER_FOLD_DURATION_MS);
+            if (progress >= 1) {
+                animationRef.current = null;
+                overlay.classList.remove("page-turn-overlay--active");
+                overlay.classList.add("page-turn-overlay--primed");
+                if (primeQueuedRef.current) schedulePageTurnPrime();
+                return;
+            }
+            const fold = paperFold(progress, width, height, to > from);
+            outgoingFace.style.clipPath = fold.front;
+            incomingFace.style.clipPath = fold.back;
+            incomingFace.style.transform = fold.reflection;
+            crease.style.transform = fold.crease;
+            crease.style.opacity = String(Math.min(1, fold.lift * 4));
+            animationRef.current = requestAnimationFrame(draw);
+        };
+        draw(start);
+    }, [schedulePageTurnPrime]);
+
     const runCubeTurn = useCallback((start: number, target: number): boolean => {
         const scrollContainer = bookRef.current;
         const overlayElement = pageTurnOverlayRef.current;
@@ -705,11 +749,15 @@ const Book = forwardRef<BookHandle, PageProps>(({
         }
         resetPageTurnEffect(scrollContainer);
 
+        if (pageTurnAnimation === "paper") {
+            pageTurnOverlayRef.current?.classList.remove("page-turn-overlay--active");
+        }
         const start = scrollContainer.scrollLeft;
         const distance = target - start;
 
         if (
             pageTurnAnimation === "none" ||
+            (pageTurnAnimation === "scroll" && Math.abs(distance) > pageWidth * noOfPages + 1) ||
             prefersReducedMotion() ||
             Math.abs(distance) < 1
         ) {
@@ -717,6 +765,10 @@ const Book = forwardRef<BookHandle, PageProps>(({
             return;
         }
 
+        if (pageTurnAnimation === "paper") {
+            runPaperTurn(scrollContainer, start, target);
+            return;
+        }
         if (useCubeTurn) {
             if (!runCubeTurn(start, target)) {
                 scrollContainer.scrollLeft = target;
@@ -751,35 +803,30 @@ const Book = forwardRef<BookHandle, PageProps>(({
             }
         };
         animationRef.current = requestAnimationFrame(animateScroll);
-    }, [cancelCubeTurn, pageTurnAnimation, pageWidth, noOfPages, runCubeTurn]);
+    }, [cancelCubeTurn, pageTurnAnimation, pageWidth, noOfPages, runCubeTurn, runPaperTurn]);
 
     const goToPage = useCallback((targetPage: number) => {
-        let safePage = targetPage;
-        if (safePage < 0) safePage = 0;
-        if (safePage >= pageCount) safePage = pageCount - 1;
-
-        updateCurrentPage(safePage);
-        performScrollAnimation(safePage);
+        const destination = resolvePage(targetPage, pageCount);
+        if (!destination) return;
+        percentReadRef.current = destination.progress;
+        setPercentRead(destination.progress);
+        updateCurrentPage(destination.index);
+        performScrollAnimation(destination.index);
     }, [pageCount, performScrollAnimation, updateCurrentPage]);
 
     const setProgress = useCallback((progress: number) => {
         const clampedProgress = Math.max(0, Math.min(1, progress));
+        percentReadRef.current = clampedProgress;
         setPercentRead(clampedProgress);
-
         if (pageCount <= 0) return;
-        let targetPage = Math.round(pageCount * clampedProgress);
-        targetPage = Math.max(0, Math.min(pageCount - 1, targetPage));
-        updateCurrentPage(targetPage);
-        performScrollAnimation(targetPage);
-    }, [pageCount, performScrollAnimation, setPercentRead, updateCurrentPage]);
+        const page = spreadForProgress(clampedProgress, pageCount);
+        updateCurrentPage(page);
+        performScrollAnimation(page);
+    }, [pageCount, performScrollAnimation, updateCurrentPage]);
 
     const changePage = useCallback((amount: number) => {
-        let newValue = currentPageRef.current + amount;
-        if (newValue < 0) newValue = 0;
-        if (newValue >= pageCount) newValue = pageCount - 1;
-        updateCurrentPage(newValue);
-        performScrollAnimation(newValue);
-    }, [pageCount, performScrollAnimation, updateCurrentPage]);
+        goToPage(currentPageRef.current + amount);
+    }, [goToPage]);
 
     // 4. Expose methods via ref
     useImperativeHandle(ref, () => ({
@@ -1530,8 +1577,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
                     setPageCount(noOfWholePages);
                     if (noOfWholePages > 0 && currentBookRef.clientWidth > 0) {
                         const currentPercent = percentReadRef.current;
-                        let targetPage = Math.round(noOfWholePages * currentPercent);
-                        targetPage = Math.max(0, Math.min(noOfWholePages - 1, targetPage));
+                        const targetPage = spreadForProgress(currentPercent, noOfWholePages);
                         updateCurrentPage(targetPage);
                         currentBookRef.scrollLeft = targetPage * pageWidth * noOfPages;
                     } else {
