@@ -16,7 +16,8 @@ import useNavigation from "../hooks/useNavigation";
 import PageNumber from "./PageNumber/PageNumber";
 import { calculatePageOfElement } from "../helpful_functions/calculatePageOfElement";
 import Toast from "./Toast/Toast";
-import { paperFold, PAPER_FOLD_DURATION_MS, type PageTurnAnimation } from "./BokReader/pageTurnAnimations";
+import { buildPaperSheet } from "./BokReader/paperTurn";
+import type { PageTurnAnimation } from "./BokReader/pageTurnAnimations";
 
 export interface BookHandle {
     goToPage: (page: number) => void;
@@ -64,8 +65,8 @@ const PAGE_TURN_ANIMATION_DURATION_MS = 340;
 const CUBE_TURN_EASING = "cubic-bezier(0.65, 0, 0.35, 1)";
 // A tap during a turn speeds that turn up and then chains the next one,
 // which also runs faster, so rapid taps keep up without snapping.
-const CUBE_TURN_RUSH_RATE = 2.5;
-const CUBE_TURN_CHAINED_RATE = 1.6;
+const TURN_RUSH_RATE = 2.5;
+const TURN_CHAINED_RATE = 1.6;
 
 const getMenuTopPosition = ({
     anchorTop,
@@ -251,10 +252,7 @@ const removeDuplicateIds = (element: HTMLElement) => {
     element.removeAttribute("id");
 };
 
-const createPageTurnFace = (source: HTMLDivElement): { face: HTMLDivElement; clone: HTMLDivElement } => {
-    const face = document.createElement("div");
-    face.className = "page-turn-face";
-
+const clonePage = (source: HTMLDivElement) => {
     const clone = source.cloneNode(true) as HTMLDivElement;
     removeDuplicateIds(clone);
     clone.classList.add("book-page--page-turn-clone");
@@ -268,51 +266,63 @@ const createPageTurnFace = (source: HTMLDivElement): { face: HTMLDivElement; clo
     clone.style.webkitUserSelect = "none";
     clone.setAttribute("aria-hidden", "true");
 
+    return clone;
+};
+
+const createPageTurnFace = (source: HTMLDivElement) => {
+    const face = document.createElement("div");
+    face.className = "page-turn-face";
+    const clone = clonePage(source);
     face.appendChild(clone);
     return { face, clone };
 };
 
-type PageTurnFaces = {
-    cube: HTMLDivElement;
-    outgoingFace: HTMLDivElement;
-    incomingFace: HTMLDivElement;
-    outgoingClone: HTMLDivElement;
-    incomingClone: HTMLDivElement;
-    depth: number;
-    height: number;
-};
-
-const buildPageTurnFaces = (source: HTMLDivElement, depth: number): PageTurnFaces => {
+function buildCube(source: HTMLDivElement, depth: number) {
     const cube = document.createElement("div");
     cube.className = "page-turn-cube";
-
-    const { face: outgoingFace, clone: outgoingClone } = createPageTurnFace(source);
-    const { face: incomingFace, clone: incomingClone } = createPageTurnFace(source);
-
-    outgoingFace.style.transform = `rotateY(0deg) translateZ(${depth}px)`;
-    cube.style.transform = `translateZ(${-depth}px) rotateY(0deg)`;
-    cube.append(outgoingFace, incomingFace);
-
+    let outgoing = createPageTurnFace(source);
+    let incoming = createPageTurnFace(source);
+    cube.append(outgoing.face, incoming.face);
+    const start = `translateZ(${-depth}px) rotateY(0deg)`;
+    cube.style.transform = start;
     return {
-        cube,
-        outgoingFace,
-        incomingFace,
-        outgoingClone,
-        incomingClone,
-        depth,
-        height: source.clientHeight
+        root: cube,
+        prime(position: number) {
+            outgoing.clone.scrollLeft = position;
+            incoming.clone.scrollLeft = position + depth * 2;
+        },
+        play(from: number, to: number) {
+            const angle = to >= from ? 90 : -90;
+            outgoing.face.style.transform = `rotateY(0deg) translateZ(${depth}px)`;
+            incoming.face.style.transform = `rotateY(${angle}deg) translateZ(${depth}px)`;
+            outgoing.clone.scrollLeft = from;
+            incoming.clone.scrollLeft = to;
+            // The incoming page will be the outgoing face of the next turn.
+            [outgoing, incoming] = [incoming, outgoing];
+            return [cube.animate([
+                { transform: start },
+                { transform: `translateZ(${-depth}px) rotateY(${-angle}deg)` }
+            ], { duration: PAGE_TURN_ANIMATION_DURATION_MS, easing: CUBE_TURN_EASING, fill: "both" })];
+        }
     };
-};
+}
 
-// After a turn the incoming face already shows the current page, so it
-// becomes the outgoing face of the next turn and doesn't need repainting.
-const swapPageTurnFaceRoles = (faces: PageTurnFaces) => {
-    [faces.outgoingFace, faces.incomingFace] = [faces.incomingFace, faces.outgoingFace];
-    [faces.outgoingClone, faces.incomingClone] = [faces.incomingClone, faces.outgoingClone];
-};
+function prepareTurn(source: HTMLDivElement, overlay: HTMLDivElement, mode: PageTurnAnimation) {
+    const width = source.clientWidth;
+    const height = source.clientHeight;
+    const surface = mode === "paper"
+        ? buildPaperSheet(clonePage(source), width, height)
+        : buildCube(source, width / 2);
+    overlay.classList.toggle("page-turn-overlay--paper", mode === "paper");
+    overlay.classList.add("page-turn-overlay--primed");
+    overlay.replaceChildren(surface.root);
+    // The clones must be attached and laid out before setting scrollLeft.
+    surface.prime(source.scrollLeft);
+    return { ...surface, width, height, mode };
+}
 
-type CubeTurn = {
-    animation: Animation;
+type OverlayTurn = {
+    animations: Animation[];
     target: number;
 };
 
@@ -399,9 +409,9 @@ const Book = forwardRef<BookHandle, PageProps>(({
 
     const percentReadRef = useRef(percentRead);
     const animationRef = useRef<number | null>(null);
-    const cubeTurnRef = useRef<CubeTurn | null>(null);
-    const queuedCubeTurnTargetRef = useRef<number | null>(null);
-    const primedFacesRef = useRef<PageTurnFaces | null>(null);
+    const overlayTurnRef = useRef<OverlayTurn | null>(null);
+    const queuedTurnTargetRef = useRef<number | null>(null);
+    const primedFacesRef = useRef<ReturnType<typeof prepareTurn> | null>(null);
     const primeIdleHandleRef = useRef<number | null>(null);
     const primeQueuedRef = useRef(false);
     const layoutReadyRef = useRef(false);
@@ -416,36 +426,25 @@ const Book = forwardRef<BookHandle, PageProps>(({
         clearPageTurnOverlay(pageTurnOverlayRef.current);
     }, []);
 
-    // Stops an in-flight cube turn. The real page is already at the turn's
-    // target, so hiding the overlay leaves the reader in its final state.
-    const cancelCubeTurn = useCallback(() => {
-        queuedCubeTurnTargetRef.current = null;
-        const turn = cubeTurnRef.current;
+    // The real page already sits at the destination under the overlay.
+    const cancelOverlayTurn = useCallback(() => {
+        queuedTurnTargetRef.current = null;
+        const turn = overlayTurnRef.current;
         if (!turn) return;
-        cubeTurnRef.current = null;
-        turn.animation.onfinish = null;
-        turn.animation.cancel();
-
-        const overlayElement = pageTurnOverlayRef.current;
-        if (!overlayElement) return;
-        overlayElement.classList.remove("page-turn-overlay--active");
-        if (primedFacesRef.current) {
-            overlayElement.classList.add("page-turn-overlay--primed");
-        }
+        overlayTurnRef.current = null;
+        turn.animations.forEach(animation => animation.cancel());
+        pageTurnOverlayRef.current?.classList.remove("page-turn-overlay--active");
     }, []);
 
-    // Deep-cloning the whole book and laying out two full copies of it is the
-    // expensive part of the cube turn, and it scales with book length. Do it
-    // once while idle and reuse the faces for every page turn, so a turn only
-    // has to set scrollLeft on already-rendered clones and animate a
-    // composited transform.
+    // Lay out the clone(s) once while idle. On long books this dominates
+    // the cost of the first page turn.
     const primePageTurnFaces = useCallback(() => {
         primeIdleHandleRef.current = null;
 
         if ((pageTurnAnimation !== "three-d" && pageTurnAnimation !== "paper") || prefersReducedMotion()) return;
         if (!layoutReadyRef.current || pageWidth <= 0) return;
 
-        if (animationRef.current || cubeTurnRef.current) {
+        if (animationRef.current || overlayTurnRef.current) {
             // Never clobber an in-flight page turn; rebuild once it finishes.
             primeQueuedRef.current = true;
             return;
@@ -454,38 +453,16 @@ const Book = forwardRef<BookHandle, PageProps>(({
 
         const scrollContainer = bookRef.current;
         const overlayElement = pageTurnOverlayRef.current;
-        const containerRect = containerElementRef.current?.getBoundingClientRect()
-            ?? scrollContainer?.getBoundingClientRect();
-        if (!scrollContainer || !overlayElement || !containerRect) return;
-        if (containerRect.width <= 0 || containerRect.height <= 0) return;
-
-        const faces = buildPageTurnFaces(scrollContainer, containerRect.width / 2);
-
-        // Pre-scroll the faces to the most likely next turn so the first
-        // animated frame usually has nothing new to paint.
-        const spreadWidth = pageWidth * noOfPages;
-        faces.outgoingClone.scrollLeft = scrollContainer.scrollLeft;
-        faces.incomingClone.scrollLeft = spreadWidth > 0
-            ? scrollContainer.scrollLeft + spreadWidth
-            : scrollContainer.scrollLeft;
-
-        overlayElement.replaceChildren(faces.cube);
-        overlayElement.classList.add("page-turn-overlay--primed");
-
-        // Force the clones' layout to happen now, while idle, instead of on
-        // the critical path of the next page turn.
-        void faces.outgoingClone.scrollWidth;
-        void faces.incomingClone.scrollWidth;
-
-        primedFacesRef.current = faces;
-    }, [containerElementRef, noOfPages, pageTurnAnimation, pageWidth]);
+        if (!scrollContainer || !overlayElement || !scrollContainer.clientHeight) return;
+        primedFacesRef.current = prepareTurn(scrollContainer, overlayElement, pageTurnAnimation);
+    }, [pageTurnAnimation, pageWidth]);
 
     const schedulePageTurnPrime = useCallback(() => {
         if (primeIdleHandleRef.current !== null) {
             cancelIdleTask(primeIdleHandleRef.current);
             primeIdleHandleRef.current = null;
         }
-        if ((pageTurnAnimation !== "three-d" && pageTurnAnimation !== "paper")) return;
+        if (pageTurnAnimation !== "three-d" && pageTurnAnimation !== "paper") return;
         primeIdleHandleRef.current = requestIdleTask(primePageTurnFaces);
     }, [pageTurnAnimation, primePageTurnFaces]);
 
@@ -495,13 +472,13 @@ const Book = forwardRef<BookHandle, PageProps>(({
             cancelAnimationFrame(animationRef.current);
             animationRef.current = null;
         }
-        cancelCubeTurn();
+        cancelOverlayTurn();
         if (scrollContainer) {
             resetPageTurnEffect(scrollContainer);
         }
         clearPrimedPageTurnFaces();
         schedulePageTurnPrime();
-    }, [pageTurnAnimation, cancelCubeTurn, clearPrimedPageTurnFaces, schedulePageTurnPrime]);
+    }, [pageTurnAnimation, cancelOverlayTurn, clearPrimedPageTurnFaces, schedulePageTurnPrime]);
 
     useEffect(() => {
         // The copies of the book in the overlay stay rendered between turns;
@@ -573,174 +550,69 @@ const Book = forwardRef<BookHandle, PageProps>(({
 
     // --- ANIMATION & NAVIGATION LOGIC ---
 
-    // Turns the cube from the page at `start` to the page at `target`.
-    // Returns false when the turn can't be animated, so the caller can jump.
-    const runPaperTurn = useCallback((source: HTMLDivElement, from: number, to: number) => {
+    const runOverlayTurn = useCallback((start: number, target: number) => {
+        const source = bookRef.current;
         const overlay = pageTurnOverlayRef.current;
-        const width = source.clientWidth;
-        const height = source.clientHeight;
-        if (!overlay || !width || !height) {
+        if (!source || !overlay || !source.clientWidth || !source.clientHeight) return;
+        const cached = primedFacesRef.current;
+        const surface = cached && cached.mode === pageTurnAnimation &&
+            cached.width === source.clientWidth && cached.height === source.clientHeight
+            ? cached : prepareTurn(source, overlay, pageTurnAnimation);
+        primedFacesRef.current = surface;
+        overlay.classList.add("page-turn-overlay--active");
+
+        const turn = (from: number, to: number, rate: number) => {
+            const animations = surface.play(from, to);
             source.scrollLeft = to;
-            return;
-        }
-        let faces = primedFacesRef.current;
-        if (!faces || faces.depth !== width / 2 || faces.height !== height) {
-            faces = buildPageTurnFaces(source, width / 2);
-            primedFacesRef.current = faces;
-            overlay.replaceChildren(faces.cube);
-        }
-        const { cube, outgoingFace, incomingFace, outgoingClone, incomingClone } = faces;
-        cube.classList.add("paper-sheet");
-        cube.style.transform = outgoingFace.style.transform = "none";
-        const crease = cube.querySelector<HTMLElement>(".paper-crease") ?? document.createElement("div");
-        crease.className = "paper-crease";
-        if (!crease.parentNode) cube.append(crease);
-        overlay.classList.add("page-turn-overlay--active", "page-turn-overlay--paper");
-        outgoingClone.scrollLeft = incomingClone.scrollLeft = from;
-        source.scrollLeft = to;
-
-        const start = performance.now();
-        const draw = (now: number) => {
-            const progress = Math.max(0, (now - start) / PAPER_FOLD_DURATION_MS);
-            if (progress >= 1) {
-                animationRef.current = null;
-                overlay.classList.remove("page-turn-overlay--active");
-                overlay.classList.add("page-turn-overlay--primed");
-                if (primeQueuedRef.current) schedulePageTurnPrime();
-                return;
-            }
-            const fold = paperFold(progress, width, height, to > from);
-            outgoingFace.style.clipPath = fold.front;
-            incomingFace.style.clipPath = fold.back;
-            incomingFace.style.transform = fold.reflection;
-            crease.style.transform = fold.crease;
-            crease.style.opacity = String(Math.min(1, fold.lift * 4));
-            animationRef.current = requestAnimationFrame(draw);
-        };
-        draw(start);
-    }, [schedulePageTurnPrime]);
-
-    const runCubeTurn = useCallback((start: number, target: number): boolean => {
-        const scrollContainer = bookRef.current;
-        const overlayElement = pageTurnOverlayRef.current;
-        if (!scrollContainer || !overlayElement) return false;
-
-        const containerRect = containerElementRef.current?.getBoundingClientRect() ?? scrollContainer.getBoundingClientRect();
-        if (containerRect.width <= 0 || containerRect.height <= 0) return false;
-        const depth = containerRect.width / 2;
-
-        // Reuse the faces primed while idle; fall back to a synchronous
-        // build (e.g. the first turn right after load) when unavailable
-        // or stale after a resize.
-        let faces = primedFacesRef.current;
-        if (
-            !faces ||
-            Math.abs(faces.depth - depth) > 0.5 ||
-            Math.abs(faces.height - scrollContainer.clientHeight) > 0.5
-        ) {
-            faces = buildPageTurnFaces(scrollContainer, depth);
-            overlayElement.replaceChildren(faces.cube);
-            primedFacesRef.current = faces;
-        }
-        if (typeof faces.cube.animate !== "function") return false;
-
-        const turnFaces = faces;
-        const { cube } = turnFaces;
-
-        const turn = (from: number, to: number, playbackRate: number) => {
-            const direction = to >= from ? 1 : -1;
-            const { outgoingFace, incomingFace, outgoingClone, incomingClone } = turnFaces;
-
-            outgoingFace.style.transform = `rotateY(0deg) translateZ(${depth}px)`;
-            incomingFace.style.transform = `rotateY(${direction * 90}deg) translateZ(${depth}px)`;
-            cube.style.transform = `translateZ(${-depth}px) rotateY(0deg)`;
-
-            // The overlay must be laid out before the clones can scroll.
-            overlayElement.classList.remove("page-turn-overlay--primed");
-            overlayElement.classList.add("page-turn-overlay--active");
-            outgoingClone.scrollLeft = from;
-            incomingClone.scrollLeft = to;
-
-            // The opaque overlay hides the real page, so move it to the
-            // target now. Ending the turn is then just hiding the overlay.
-            scrollContainer.scrollLeft = to;
-
-            const animation = cube.animate(
-                [
-                    { transform: `translateZ(${-depth}px) rotateY(0deg)` },
-                    { transform: `translateZ(${-depth}px) rotateY(${-direction * 90}deg)` }
-                ],
-                {
-                    duration: PAGE_TURN_ANIMATION_DURATION_MS,
-                    easing: CUBE_TURN_EASING,
-                    // Hold the last frame until the overlay is swapped out.
-                    fill: "forwards"
-                }
-            );
-            animation.playbackRate = playbackRate;
-
-            const cubeTurn: CubeTurn = { animation, target: to };
-            cubeTurnRef.current = cubeTurn;
-
-            animation.onfinish = () => {
-                if (cubeTurnRef.current !== cubeTurn) return;
-                cubeTurnRef.current = null;
-                swapPageTurnFaceRoles(turnFaces);
-
-                const queuedTarget = queuedCubeTurnTargetRef.current;
-                queuedCubeTurnTargetRef.current = null;
-                if (queuedTarget !== null && Math.abs(queuedTarget - to) >= 1) {
-                    // The finished frame and the next turn's first frame look
-                    // the same, so chain straight into it with the overlay up.
-                    turn(to, queuedTarget, CUBE_TURN_CHAINED_RATE);
-                    animation.cancel();
+            if (rate !== 1) animations.forEach(animation => { animation.playbackRate = rate; });
+            const active = { animations, target: to };
+            overlayTurnRef.current = active;
+            animations[0].onfinish = () => {
+                if (overlayTurnRef.current !== active) return;
+                overlayTurnRef.current = null;
+                const queued = queuedTurnTargetRef.current;
+                queuedTurnTargetRef.current = null;
+                animations.forEach(animation => animation.cancel());
+                if (queued !== null && Math.abs(queued - to) >= 1) {
+                    turn(to, queued, TURN_CHAINED_RATE);
                     return;
                 }
-
-                // Keep the faces for the next turn instead of deep-cloning
-                // the whole book again on every page change.
-                overlayElement.classList.remove("page-turn-overlay--active");
-                overlayElement.classList.add("page-turn-overlay--primed");
-                animation.cancel();
-
-                if (primeQueuedRef.current) {
-                    schedulePageTurnPrime();
-                }
+                overlay.classList.remove("page-turn-overlay--active");
+                if (primeQueuedRef.current) schedulePageTurnPrime();
             };
         };
-
         turn(start, target, 1);
-        return true;
-    }, [containerElementRef, schedulePageTurnPrime]);
+    }, [pageTurnAnimation, schedulePageTurnPrime]);
 
     const performScrollAnimation = useCallback((targetPage: number) => {
         const scrollContainer = bookRef.current;
         if (!scrollContainer) return;
 
         const target = targetPage * pageWidth * noOfPages;
-        const useCubeTurn = pageTurnAnimation === "three-d" && !prefersReducedMotion();
+        const useOverlay = (pageTurnAnimation === "three-d" || pageTurnAnimation === "paper") &&
+            !prefersReducedMotion() && typeof scrollContainer.animate === "function";
 
-        const cubeTurn = cubeTurnRef.current;
-        if (cubeTurn) {
-            if (useCubeTurn) {
+        const overlayTurn = overlayTurnRef.current;
+        if (overlayTurn) {
+            if (useOverlay) {
                 // Let the current turn finish quickly, then chain into the
                 // latest requested page instead of snapping back mid-turn.
-                if (Math.abs(target - cubeTurn.target) < 1) {
-                    queuedCubeTurnTargetRef.current = null;
+                if (Math.abs(target - overlayTurn.target) < 1) {
+                    queuedTurnTargetRef.current = null;
                     return;
                 }
-                queuedCubeTurnTargetRef.current = target;
-                const { animation } = cubeTurn;
-                if (animation.playbackRate < CUBE_TURN_RUSH_RATE) {
+                queuedTurnTargetRef.current = target;
+                overlayTurn.animations.forEach(animation => {
+                    if (animation.playbackRate >= TURN_RUSH_RATE) return;
                     if (typeof animation.updatePlaybackRate === "function") {
-                        animation.updatePlaybackRate(CUBE_TURN_RUSH_RATE);
+                        animation.updatePlaybackRate(TURN_RUSH_RATE);
                     } else {
-                        animation.playbackRate = CUBE_TURN_RUSH_RATE;
+                        animation.playbackRate = TURN_RUSH_RATE;
                     }
-                }
+                });
                 return;
             }
-            cancelCubeTurn();
+            cancelOverlayTurn();
         }
 
         if (animationRef.current) {
@@ -749,9 +621,6 @@ const Book = forwardRef<BookHandle, PageProps>(({
         }
         resetPageTurnEffect(scrollContainer);
 
-        if (pageTurnAnimation === "paper") {
-            pageTurnOverlayRef.current?.classList.remove("page-turn-overlay--active");
-        }
         const start = scrollContainer.scrollLeft;
         const distance = target - start;
 
@@ -765,14 +634,8 @@ const Book = forwardRef<BookHandle, PageProps>(({
             return;
         }
 
-        if (pageTurnAnimation === "paper") {
-            runPaperTurn(scrollContainer, start, target);
-            return;
-        }
-        if (useCubeTurn) {
-            if (!runCubeTurn(start, target)) {
-                scrollContainer.scrollLeft = target;
-            }
+        if (useOverlay) {
+            runOverlayTurn(start, target);
             return;
         }
 
@@ -803,7 +666,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
             }
         };
         animationRef.current = requestAnimationFrame(animateScroll);
-    }, [cancelCubeTurn, pageTurnAnimation, pageWidth, noOfPages, runCubeTurn, runPaperTurn]);
+    }, [cancelOverlayTurn, pageTurnAnimation, pageWidth, noOfPages, runOverlayTurn]);
 
     const goToPage = useCallback((targetPage: number) => {
         const destination = resolvePage(targetPage, pageCount);
@@ -1589,7 +1452,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
                         initialLoadDoneRef.current = true;
                         document.getElementById("root")?.dispatchEvent(new CustomEvent("react-ready"));
                     }
-                    // The book is fully laid out now; warm the cube faces while
+                    // The book is fully laid out now; warm the page overlay while
                     // idle so the next page turn doesn't clone/lay out the whole
                     // book on the critical path.
                     layoutReadyRef.current = true;
@@ -1606,7 +1469,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
                 cancelAnimationFrame(animationRef.current);
                 animationRef.current = null;
             }
-            cancelCubeTurn();
+            cancelOverlayTurn();
             resetPageTurnEffect(currentBookRef);
             if (primeIdleHandleRef.current !== null) {
                 cancelIdleTask(primeIdleHandleRef.current);
@@ -1614,7 +1477,7 @@ const Book = forwardRef<BookHandle, PageProps>(({
             }
             clearPrimedPageTurnFaces();
         };
-    }, [pageWidth, pageHeight, sidePadding, topPadding, fontSize, lineHeight, fontFamily, noOfPages, renderedContent, title, setIsLoading, positionHighlightNoteMarkers, schedulePageTurnPrime, clearPrimedPageTurnFaces, cancelCubeTurn, updateCurrentPage]);
+    }, [pageWidth, pageHeight, sidePadding, topPadding, fontSize, lineHeight, fontFamily, noOfPages, renderedContent, title, setIsLoading, positionHighlightNoteMarkers, schedulePageTurnPrime, clearPrimedPageTurnFaces, cancelOverlayTurn, updateCurrentPage]);
 
 
     useEffect(() => {

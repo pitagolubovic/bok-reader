@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolvePage, spreadForProgress } from "../src/components/BokReader/navigation";
 import { calculatePageOfElement } from "../src/helpful_functions/calculatePageOfElement";
-import { paperFold } from "../src/components/BokReader/pageTurnAnimations";
+import { paperFold } from "../src/components/BokReader/paperTurn";
 
 test("a reflow after a chapter jump restores the last requested spread", () => {
     let position = resolvePage(93, 100)!;
@@ -31,14 +31,32 @@ test("chapter inside a positioned wrapper uses its first book fragment", () => {
     }
 });
 
-test("the fold mirrors both directions and leaves the crease fixed", () => {
-    for (const forward of [true, false]) {
-        const frame = paperFold(0.5, 400, 800, forward);
-        const [a,b,c,d,e,f] = frame.reflection.slice(7,-1).split(",").map(Number);
-        expect(a*d-b*c).toBeCloseTo(-1);
-        expect(a*200+c*400+e).toBeCloseTo(200);
-        expect(b*200+d*400+f).toBeCloseTo(400);
-        expect(paperFold(0, 400, 800, forward).lift).toBe(0);
-        expect(paperFold(1, 400, 800, forward).lift).toBeCloseTo(0);
+test("the lower corner lifts first and the fold clears the page in either direction", () => {
+    for (const [width, height] of [[390, 740], [900, 500]]) {
+        const edges = (t: number, forward: boolean) => {
+            const { front } = paperFold(t, width, height, forward);
+            const [, top, bottom] = front.slice(8).split(",").map(value => parseFloat(value));
+            return { top, bottom };
+        };
+        expect(edges(0, true)).toEqual({ top: width, bottom: width });
+        expect(edges(1, true)).toEqual({ top: 0, bottom: 0 });
+        let lastBottom = width;
+        for (let i = 1; i <= 24; i++) {
+            const { top, bottom } = edges(i / 24, true);
+            const reverse = edges(i / 24, false);
+            expect(reverse.top + top).toBeCloseTo(width);
+            expect(reverse.bottom + bottom).toBeCloseTo(width);
+            expect(bottom).toBeLessThan(lastBottom);
+            if (i < 24) expect(bottom).toBeLessThan(top);
+            lastBottom = bottom;
+        }
+    }
+});
+
+test("the crease lighting fades away at both ends of the turn", () => {
+    for (const t of [0, 0.5, 1]) {
+        const frame = paperFold(t, 390, 740, true);
+        expect(frame.light.opacity).toBeCloseTo(t === 0.5 ? 1 : 0);
+        expect(frame.shadow.opacity).toBe(frame.light.opacity);
     }
 });

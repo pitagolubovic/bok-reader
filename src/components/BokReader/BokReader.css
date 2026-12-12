@@ -659,27 +659,61 @@
     perspective: none;
 }
 
-.paper-sheet .page-turn-face:nth-child(2) {
-    transform-origin: 0 0;
-    backface-visibility: visible;
-    background: color-mix(in srgb, var(--bg-color) 94%, #e5cfac);
-    box-shadow: inset 0 0 0 1px rgb(120 99 72 / 24%);
-}
-
-.paper-sheet .page-turn-face:nth-child(2) .book-page--page-turn-clone {
-    opacity: 0.085;
-}
-
-.paper-crease {
+.paper-pivot, .paper-clip, .paper-front, .paper-back, .paper-light, .paper-shadow {
     position: absolute;
+    transform-origin: 0 0;
+}
+
+.paper-pivot {
     top: 0;
-    left: -50%;
-    width: 100%;
-    height: 150%;
-    transform-origin: 50% 0;
-    background: linear-gradient(90deg,
-        transparent 30%, rgb(70 43 16 / 9%) 41%,
-        rgb(255 250 230 / 24%) 47%, rgb(255 255 255 / 40%) 49.6%,
-        rgb(66 39 12 / 24%) 50%, rgb(0 0 0 / 30%) 50.1%,
-        rgb(0 0 0 / 12%) 54%, transparent 64%);
+    left: 0;
+    will-change: transform;
+}
+
+.paper-clip {
+    right: 0;
+    overflow: hidden;
+}
+
+.paper-front {
+    inset: 0;
+    background: var(--bg-color);
+    will-change: clip-path;
+}
+
+.paper-front .book-page--page-turn-clone {
+    will-change: transform;
+}
+
+.paper-back {
+    left: 100%;
+    top: 50%;
+    overflow: hidden;
+    will-change: transform;
+    --paper-stock: color-mix(in srgb, var(--bg-color) 94%, var(--text-color));
+    --paper-edge: color-mix(in srgb, var(--bg-color) 85%, var(--text-color));
+    background: linear-gradient(110deg, var(--paper-stock) 50%,
+        color-mix(in srgb, var(--bg-color) 90%, var(--text-color)) 83%, var(--paper-stock));
+    border-radius: 0 0 9px 0;
+    box-shadow: inset -1px -1px 0 var(--paper-edge),
+        4px 5px 10px rgb(0 0 0 / 15%), 10px 15px 32px rgb(0 0 0 / 12%);
+}
+
+/* Keep the highlight close to the paper color, especially on OLED. */
+.paper-light, .paper-shadow {
+    left: 0;
+    transform-origin: left center;
+    will-change: transform, opacity;
+}
+
+.paper-light {
+    background: linear-gradient(to right, rgb(0 0 0 / 16%),
+        color-mix(in srgb, var(--bg-color) 86%, white) 10%,
+        color-mix(in srgb, var(--bg-color) 83%, white) 19%,
+        rgb(0 0 0 / 6%) 70%, transparent);
+}
+
+.paper-shadow {
+    background: linear-gradient(to right, rgb(0 0 0 / 26%),
+        rgb(0 0 0 / 14%) 18%, rgb(0 0 0 / 4%) 56%, transparent);
 }
